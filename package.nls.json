@@ -1,4 +1,5 @@
 {
     "multiRef.find.title": "Find References (New Window)",
-    "multiRef.callHierarchy.title": "Show Call Hierarchy (New Window)"
+    "multiRef.callHierarchy.title": "Show Call Hierarchy (New Window)",
+    "multiRef.followCursor.description": "Update the unlocked call graph panel automatically when the cursor moves to another function."
 }

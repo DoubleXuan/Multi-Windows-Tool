@@ -1,4 +1,5 @@
 {
     "multiRef.find.title": "查找所有引用 (独立窗口)",
-    "multiRef.callHierarchy.title": "显示调用层级结构 (独立窗口)"
+    "multiRef.callHierarchy.title": "显示调用层级结构 (独立窗口)",
+    "multiRef.followCursor.description": "光标移到其他函数上时，自动更新未锁定的调用关系图面板。"
 }
