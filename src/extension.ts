@@ -37,7 +37,7 @@ const PREFS_KEY = 'multiRef.callHierarchyPrefs';
 
 const DEFAULT_PREFS: CallHierarchyPrefs = {
     viewMode: 'graph',
-    direction: 'both',
+    direction: 'incoming',
     orientation: 'horizontal',
     edgeStyle: 'orthogonal',
     showFileName: true
@@ -793,6 +793,9 @@ function getCallHierarchyHtml(webview: vscode.Webview, extensionUri: vscode.Uri,
                 <div id="nodes-layer" class="nodes-layer"></div>
             </div>
 
+            <div class="graph-scrollbar scrollbar-x hidden" id="scrollbar-x"><div class="scrollbar-thumb"></div></div>
+            <div class="graph-scrollbar scrollbar-y hidden" id="scrollbar-y"><div class="scrollbar-thumb"></div></div>
+
             <div class="graph-hud hud-bottom-left" id="graph-status">
                 <span class="legend-item legend-caller"><i class="legend-dot"></i>被调用</span>
                 <span class="legend-item legend-callee"><i class="legend-dot"></i>调用了</span>
@@ -805,11 +808,11 @@ function getCallHierarchyHtml(webview: vscode.Webview, extensionUri: vscode.Uri,
             </div>
 
             <div class="graph-hud hud-bottom-right">
-                <button class="hud-btn" id="btn-zoom-out" title="缩小 (-)">
+                <button class="hud-btn" id="btn-zoom-out" title="缩小 (- 或 Ctrl+滚轮)">
                     <span class="codicon codicon-zoom-out"></span>
                 </button>
                 <button class="hud-btn hud-zoom-label" id="btn-zoom-reset" title="重置为 100%">100%</button>
-                <button class="hud-btn" id="btn-zoom-in" title="放大 (+)">
+                <button class="hud-btn" id="btn-zoom-in" title="放大 (+ 或 Ctrl+滚轮)">
                     <span class="codicon codicon-zoom-in"></span>
                 </button>
                 <span class="hud-sep"></span>

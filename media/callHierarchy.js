@@ -16,6 +16,11 @@
     const MAX_VISIBLE_LINES = 6;
     const MAX_BATCH_EXPAND_NODES = 32;
     const MAX_ROOT_HISTORY = 50;
+    // Blank space reachable around the graph when scrolling (the end side clears the floating controls)
+    const SCROLL_MARGIN_START = 24;
+    const SCROLL_MARGIN_END = 48;
+    const MIN_THUMB_SIZE = 28;
+    const DEFAULT_SCALE = 0.8;
     const MIN_SCALE = 0.2;
     const MAX_SCALE = 2.4;
 
@@ -25,7 +30,7 @@
     const state = {
         prefs: {
             viewMode: 'graph',
-            direction: 'both',
+            direction: 'incoming',
             orientation: 'horizontal',
             edgeStyle: 'orthogonal',
             showFileName: true
@@ -45,7 +50,7 @@
         panY: 0,
         scale: 1,
         hasUserInteracted: false,
-        initialPendingCount: 0,
+        awaitingFirstFrame: false,
         needsFrame: false, // framing was skipped because the graph had no size
         needsLayout: false, // cards were measured while the graph had no size
 
@@ -89,6 +94,8 @@
         graphWorld: document.getElementById('graph-world'),
         edgesSvg: document.getElementById('edges-svg'),
         nodesLayer: document.getElementById('nodes-layer'),
+        scrollbarX: document.getElementById('scrollbar-x'),
+        scrollbarY: document.getElementById('scrollbar-y'),
         treeView: document.getElementById('tree-view'),
         treeRoot: document.getElementById('tree-root'),
 
@@ -206,7 +213,7 @@
         if (!state.hasUserInteracted) autoFrameGraph();
 
         const missing = getActiveSides().filter((side) => !state.root[side].loaded && !state.root[side].error);
-        state.initialPendingCount = missing.length;
+        state.awaitingFirstFrame = missing.length > 0;
         missing.forEach((side) => requestExpand('ROOT', side, { anchorUid: null, remainingDepth: 1 }));
         return true;
     }
@@ -257,7 +264,7 @@
         state.selectedUid = null;
         state.hoveredUid = null;
         state.hasUserInteracted = false;
-        state.initialPendingCount = 0;
+        state.awaitingFirstFrame = false;
         state.needsFrame = state.prefs.viewMode !== 'graph';
 
         const rootNode = {
@@ -291,11 +298,11 @@
         });
 
         renderAll();
-        centerOnNode('ROOT', 1);
+        autoFrameGraph();
 
         // Automatically expand 1st level for active direction(s), just like Source Insight
         const sides = getActiveSides();
-        state.initialPendingCount = sides.length;
+        state.awaitingFirstFrame = true;
         sides.forEach((side) => requestExpand('ROOT', side, { anchorUid: null, remainingDepth: 1 }));
     }
 
@@ -498,12 +505,9 @@
 
     // Auto-frame smoothly once initial 1st-level expansion settles
     function settleInitialExpand() {
-        if (state.initialPendingCount > 0) {
-            state.initialPendingCount -= 1;
-            if (state.initialPendingCount === 0 && !state.hasUserInteracted) {
-                autoFrameGraph();
-            }
-        }
+        if (!state.awaitingFirstFrame || getActiveSides().some((side) => state.root[side].loading)) return;
+        state.awaitingFirstFrame = false;
+        if (!state.hasUserInteracted) autoFrameGraph();
     }
 
     function collapseSubtree(uid, side) {
@@ -618,11 +622,10 @@
 
         const edges = [];
 
-        if (isHoriz) {
-            layoutHorizontal(root, dir, edges);
-        } else {
-            layoutVertical(root, dir, edges);
-        }
+        layoutGraph(root, dir, edges, isHoriz);
+
+        const axes = Object.values(scrollAxes);
+        const wasPinned = axes.map(isAxisPinned); // judged against the previous bounds
 
         // 4. Position DOM nodes & compute global bounds
         let minX = Infinity;
@@ -658,6 +661,7 @@
             if (anchorNode && visibleList.some((v) => v.uid === anchorUid)) {
                 state.panX += (oldAnchorX - anchorNode.x) * state.scale;
                 state.panY += (oldAnchorY - anchorNode.y) * state.scale;
+                axes.forEach((axis, i) => clampPanToContent(axis, wasPinned[i]));
             }
         }
         applyWorldTransform();
@@ -667,204 +671,98 @@
         el.statusNodeCount.textContent = `${visibleList.length} 个节点`;
     }
 
-    function layoutHorizontal(root, dir, edges) {
+    /**
+     * Levels form aligned columns (horizontal) or rows (vertical). Across the levels, every
+     * node sits at the midpoint of its first and last child.
+     */
+    function layoutGraph(root, dir, edges, isHoriz) {
+        // "main" runs from level to level, "cross" runs along the siblings of a level
+        const main = isHoriz ? 'x' : 'y';
+        const mainSize = isHoriz ? 'w' : 'h';
+        const cross = isHoriz ? 'y' : 'x';
+        const crossSize = isHoriz ? 'h' : 'w';
+        const levelGap = isHoriz ? COL_GAP : LEVEL_GAP;
+        const siblingGap = isHoriz ? ROW_GAP : SIBLING_GAP;
+        const subtreeGap = isHoriz ? SUBTREE_GAP : SUBTREE_H_GAP;
+
+        const centerOf = (n) => n[cross] + n[crossSize] / 2;
+        const midpointOf = (kids) => (centerOf(kids[0]) + centerOf(kids[kids.length - 1])) / 2;
+
         const layoutSide = (side, visualDir) => {
-            const topChildren = getVisibleChildren(root, side);
+            const kidsOf = (n) => getVisibleChildren(n, side);
+            const topChildren = kidsOf(root);
             if (topChildren.length === 0) return;
 
-            // Step A: Max width per depth for strict column alignment
-            const maxW = [];
-            const measureColWidths = (nodes) => {
+            // Step A: level coordinates from the largest node of each level
+            const levelSize = [];
+            const measure = (nodes) => {
                 for (const n of nodes) {
-                    maxW[n.depth] = Math.max(maxW[n.depth] || 0, n.w);
-                    measureColWidths(getVisibleChildren(n, side));
+                    levelSize[n.depth] = Math.max(levelSize[n.depth] || 0, n[mainSize]);
+                    measure(kidsOf(n));
                 }
             };
-            measureColWidths(topChildren);
+            measure(topChildren);
 
-            const colCoord = [];
-            if (visualDir > 0) {
-                // Left edges of columns to the right of Root
-                colCoord[1] = root.w + COL_GAP;
-                for (let d = 2; d < maxW.length; d++) {
-                    colCoord[d] = colCoord[d - 1] + (maxW[d - 1] || 0) + COL_GAP;
-                }
-            } else {
-                // Right edges of columns to the left of Root
-                colCoord[1] = -COL_GAP;
-                for (let d = 2; d < maxW.length; d++) {
-                    colCoord[d] = colCoord[d - 1] - (maxW[d - 1] || 0) - COL_GAP;
-                }
+            // Near edge of each level: left/top when growing forward, right/bottom when growing backward
+            const levelCoord = [0, visualDir > 0 ? root[mainSize] + levelGap : -levelGap];
+            for (let d = 2; d < levelSize.length; d++) {
+                levelCoord[d] = levelCoord[d - 1] + visualDir * (levelSize[d - 1] + levelGap);
             }
 
-            // Step B: Bottom-up subtree heights
-            const calcSubtreeH = (n) => {
-                const kids = getVisibleChildren(n, side);
+            // Step B: stack subtrees along the cross axis, centring each parent on its children
+            const shift = (nodes, delta) => {
+                for (const n of nodes) {
+                    n[cross] += delta;
+                    shift(kidsOf(n), delta);
+                }
+            };
+            const placeSiblings = (nodes, start) => {
+                let end = start;
+                nodes.forEach((n, i) => {
+                    if (i > 0) {
+                        const nextToSubtree = kidsOf(nodes[i - 1]).length > 0 || kidsOf(n).length > 0;
+                        end += nextToSubtree ? subtreeGap : siblingGap;
+                    }
+                    end = placeSubtree(n, end);
+                });
+                return end;
+            };
+            const placeSubtree = (n, start) => {
+                n[main] = visualDir > 0 ? levelCoord[n.depth] : levelCoord[n.depth] - n[mainSize];
+                const kids = kidsOf(n);
                 if (kids.length === 0) {
-                    n._subH = n.h;
-                    return n._subH;
+                    n[cross] = start;
+                    return start + n[crossSize];
                 }
-                let sum = 0;
-                for (let i = 0; i < kids.length; i++) {
-                    sum += calcSubtreeH(kids[i]);
-                    if (i < kids.length - 1) {
-                        const curHasKids = getVisibleChildren(kids[i], side).length > 0;
-                        const nextHasKids = getVisibleChildren(kids[i + 1], side).length > 0;
-                        sum += curHasKids || nextHasKids ? SUBTREE_GAP : ROW_GAP;
-                    }
+                let end = placeSiblings(kids, start);
+                n[cross] = midpointOf(kids) - n[crossSize] / 2;
+                // A parent larger than its children must not stick out into the previous sibling
+                const overflow = start - n[cross];
+                if (overflow > 0) {
+                    shift([n], overflow);
+                    end += overflow;
                 }
-                n._childrenH = sum;
-                n._subH = Math.max(n.h, sum);
-                return n._subH;
+                return Math.max(end, n[cross] + n[crossSize]);
             };
+            placeSiblings(topChildren, 0);
+            shift(topChildren, centerOf(root) - midpointOf(topChildren));
 
-            let totalH = 0;
-            for (let i = 0; i < topChildren.length; i++) {
-                totalH += calcSubtreeH(topChildren[i]);
-                if (i < topChildren.length - 1) {
-                    const curHasKids = getVisibleChildren(topChildren[i], side).length > 0;
-                    const nextHasKids = getVisibleChildren(topChildren[i + 1], side).length > 0;
-                    totalH += curHasKids || nextHasKids ? SUBTREE_GAP : ROW_GAP;
-                }
-            }
-
-            // Step C: Assign exact X & Y top-down and emit edges
-            const placeSubtree = (parentNode, kids, topY, childrenTotalH) => {
-                let curY = topY;
-                for (let i = 0; i < kids.length; i++) {
-                    const child = kids[i];
-                    child.x = visualDir > 0 ? colCoord[child.depth] : colCoord[child.depth] - child.w;
-                    child.y = curY + (child._subH - child.h) / 2;
-
-                    const busX =
-                        visualDir > 0
-                            ? colCoord[child.depth] - COL_GAP * 0.46
-                            : colCoord[child.depth] + COL_GAP * 0.46;
-
-                    edges.push(buildEdgeRecord(parentNode, child, side, visualDir, true, busX));
-
-                    const grandKids = getVisibleChildren(child, side);
-                    if (grandKids.length > 0) {
-                        const childTop = curY + (child._subH - child._childrenH) / 2;
-                        placeSubtree(child, grandKids, childTop, child._childrenH);
-                    }
-
-                    const curHasKids = grandKids.length > 0;
-                    const nextHasKids =
-                        i < kids.length - 1 ? getVisibleChildren(kids[i + 1], side).length > 0 : false;
-                    curY += child._subH + (curHasKids || nextHasKids ? SUBTREE_GAP : ROW_GAP);
+            // Step C: edges, once all positions are final
+            const emitEdges = (parent) => {
+                for (const child of kidsOf(parent)) {
+                    const busCoord = levelCoord[child.depth] - visualDir * levelGap * 0.46;
+                    edges.push(buildEdgeRecord(parent, child, side, visualDir, isHoriz, busCoord));
+                    emitEdges(child);
                 }
             };
-
-            const rootCenterY = root.h / 2;
-            placeSubtree(root, topChildren, rootCenterY - totalH / 2, totalH);
+            emitEdges(root);
         };
 
-        if (dir === 'incoming') {
-            layoutSide('incoming', +1);
-        } else if (dir === 'outgoing') {
-            layoutSide('outgoing', +1);
-        } else {
+        if (dir === 'both') {
             layoutSide('incoming', -1);
             layoutSide('outgoing', +1);
-        }
-    }
-
-    function layoutVertical(root, dir, edges) {
-        const layoutSide = (side, visualDir) => {
-            const topChildren = getVisibleChildren(root, side);
-            if (topChildren.length === 0) return;
-
-            const maxH = [];
-            const measureRowHeights = (nodes) => {
-                for (const n of nodes) {
-                    maxH[n.depth] = Math.max(maxH[n.depth] || 0, n.h);
-                    measureRowHeights(getVisibleChildren(n, side));
-                }
-            };
-            measureRowHeights(topChildren);
-
-            const rowCoord = [];
-            if (visualDir > 0) {
-                rowCoord[1] = root.h + LEVEL_GAP;
-                for (let d = 2; d < maxH.length; d++) {
-                    rowCoord[d] = rowCoord[d - 1] + (maxH[d - 1] || 0) + LEVEL_GAP;
-                }
-            } else {
-                rowCoord[1] = -LEVEL_GAP;
-                for (let d = 2; d < maxH.length; d++) {
-                    rowCoord[d] = rowCoord[d - 1] - (maxH[d - 1] || 0) - LEVEL_GAP;
-                }
-            }
-
-            const calcSubtreeW = (n) => {
-                const kids = getVisibleChildren(n, side);
-                if (kids.length === 0) {
-                    n._subW = n.w;
-                    return n._subW;
-                }
-                let sum = 0;
-                for (let i = 0; i < kids.length; i++) {
-                    sum += calcSubtreeW(kids[i]);
-                    if (i < kids.length - 1) {
-                        const curHasKids = getVisibleChildren(kids[i], side).length > 0;
-                        const nextHasKids = getVisibleChildren(kids[i + 1], side).length > 0;
-                        sum += curHasKids || nextHasKids ? SUBTREE_H_GAP : SIBLING_GAP;
-                    }
-                }
-                n._childrenW = sum;
-                n._subW = Math.max(n.w, sum);
-                return n._subW;
-            };
-
-            let totalW = 0;
-            for (let i = 0; i < topChildren.length; i++) {
-                totalW += calcSubtreeW(topChildren[i]);
-                if (i < topChildren.length - 1) {
-                    const curHasKids = getVisibleChildren(topChildren[i], side).length > 0;
-                    const nextHasKids = getVisibleChildren(topChildren[i + 1], side).length > 0;
-                    totalW += curHasKids || nextHasKids ? SUBTREE_H_GAP : SIBLING_GAP;
-                }
-            }
-
-            const placeSubtree = (parentNode, kids, leftX) => {
-                let curX = leftX;
-                for (let i = 0; i < kids.length; i++) {
-                    const child = kids[i];
-                    child.y = visualDir > 0 ? rowCoord[child.depth] : rowCoord[child.depth] - child.h;
-                    child.x = curX + (child._subW - child.w) / 2;
-
-                    const busY =
-                        visualDir > 0
-                            ? rowCoord[child.depth] - LEVEL_GAP * 0.46
-                            : rowCoord[child.depth] + LEVEL_GAP * 0.46;
-
-                    edges.push(buildEdgeRecord(parentNode, child, side, visualDir, false, busY));
-
-                    const grandKids = getVisibleChildren(child, side);
-                    if (grandKids.length > 0) {
-                        const childLeft = curX + (child._subW - child._childrenW) / 2;
-                        placeSubtree(child, grandKids, childLeft);
-                    }
-
-                    const curHasKids = grandKids.length > 0;
-                    const nextHasKids =
-                        i < kids.length - 1 ? getVisibleChildren(kids[i + 1], side).length > 0 : false;
-                    curX += child._subW + (curHasKids || nextHasKids ? SUBTREE_H_GAP : SIBLING_GAP);
-                }
-            };
-
-            const rootCenterX = root.w / 2;
-            placeSubtree(root, topChildren, rootCenterX - totalW / 2);
-        };
-
-        if (dir === 'incoming') {
-            layoutSide('incoming', +1);
-        } else if (dir === 'outgoing') {
-            layoutSide('outgoing', +1);
         } else {
-            layoutSide('incoming', -1);
-            layoutSide('outgoing', +1);
+            layoutSide(dir, +1);
         }
     }
 
@@ -1530,6 +1428,7 @@
     function applyWorldTransform() {
         el.graphWorld.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.scale})`;
         el.btnZoomReset.textContent = `${Math.round(state.scale * 100)}%`;
+        updateScrollbars();
         scheduleSnapshot();
     }
 
@@ -1541,6 +1440,7 @@
             state.needsFrame = true;
             return;
         }
+        state.needsFrame = false;
 
         if (typeof targetScale === 'number') {
             state.scale = clamp(targetScale, MIN_SCALE, MAX_SCALE);
@@ -1549,14 +1449,7 @@
         const cx = node.x + (node.w || 160) / 2;
         const cy = node.y + (node.h || 42) / 2;
 
-        // If single-direction horizontal mode & focusing Root, place Root nicely toward the left (22% width)
-        const isSingleHoriz =
-            uid === 'ROOT' &&
-            state.prefs.orientation === 'horizontal' &&
-            state.prefs.direction !== 'both';
-        const anchorScreenX = isSingleHoriz ? Math.min(180, rect.width * 0.2) : rect.width / 2;
-
-        state.panX = anchorScreenX - cx * state.scale;
+        state.panX = rect.width / 2 - cx * state.scale;
         state.panY = rect.height / 2 - cy * state.scale;
         applyWorldTransform();
     }
@@ -1587,13 +1480,36 @@
         applyWorldTransform();
     }
 
-    function autoFrameGraph() {
-        // Fit smoothly without blowing up small graphs past 100%
-        fitViewToGraph(1.0);
+    /**
+     * Source Insight style: pin the graph to the top-left corner; levels extend to the right.
+     * On an axis where the graph does not fit, the root is centred instead if it would be out of
+     * view (or always, with centerRoot), without scrolling past the edges of the graph.
+     */
+    function autoFrameGraph(targetScale, centerRoot) {
+        const rect = el.graphView.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) {
+            state.needsFrame = true;
+            return;
+        }
+        state.needsFrame = false;
+        state.scale = clamp(targetScale || DEFAULT_SCALE, MIN_SCALE, MAX_SCALE);
+
+        for (const axis of Object.values(scrollAxes)) {
+            const { view, atStart, atEnd, fits } = getPanLimits(axis);
+            const rootStart = state.root[axis.pos] * state.scale;
+            const rootSize = state.root[axis.nodeSize] * state.scale;
+            const rootVisible = atStart + rootStart + rootSize <= view - SCROLL_MARGIN_END;
+            state[axis.pan] =
+                fits || (rootVisible && !centerRoot)
+                    ? atStart
+                    : clamp(view / 2 - rootStart - rootSize / 2, atEnd, atStart);
+        }
+        applyWorldTransform();
     }
 
     // Catch up on layout and framing skipped while the panel was hidden
     new ResizeObserver(() => {
+        updateScrollbars();
         if (!state.root || state.prefs.viewMode !== 'graph') return;
         if (!state.needsLayout && !state.needsFrame) return;
         const rect = el.graphView.getBoundingClientRect();
@@ -1616,6 +1532,135 @@
         state.hasUserInteracted = true;
         applyWorldTransform();
     }
+
+    // =========================================================
+    //  Scrolling & Scrollbars
+    // =========================================================
+    const scrollAxes = {
+        x: { bar: el.scrollbarX, pan: 'panX', pos: 'x', nodeSize: 'w', min: 'minX', max: 'maxX', size: 'width', start: 'left', client: 'clientX' },
+        y: { bar: el.scrollbarY, pan: 'panY', pos: 'y', nodeSize: 'h', min: 'minY', max: 'maxY', size: 'height', start: 'top', client: 'clientY' }
+    };
+
+    let thumbDrag = null;
+
+    /** Hidden distance before/after the viewport on one axis, in screen pixels. */
+    function getScrollRange(axis) {
+        const view = el.graphView.getBoundingClientRect()[axis.size];
+        const pan = state[axis.pan];
+        if (thumbDrag && thumbDrag.axis === axis) {
+            // Keep the range fixed while dragging so the thumb neither resizes nor disappears
+            const moved = thumbDrag.startPan - pan;
+            return { view, before: thumbDrag.before + moved, after: thumbDrag.after - moved };
+        }
+        const before = Math.max(0, SCROLL_MARGIN_START - (pan + state.bounds[axis.min] * state.scale));
+        const after = Math.max(0, pan + state.bounds[axis.max] * state.scale + SCROLL_MARGIN_END - view);
+        return { view, before, after };
+    }
+
+    /** Pan values that put the start / end of the content at the matching edge of the viewport. */
+    function getPanLimits(axis) {
+        const view = el.graphView.getBoundingClientRect()[axis.size];
+        const atStart = SCROLL_MARGIN_START - state.bounds[axis.min] * state.scale;
+        const atEnd = view - SCROLL_MARGIN_END - state.bounds[axis.max] * state.scale;
+        return { view, atStart, atEnd, fits: atEnd >= atStart };
+    }
+
+    /** True unless the user moved a graph that fits the viewport away from the top-left corner. */
+    function isAxisPinned(axis) {
+        const { atStart, fits } = getPanLimits(axis);
+        return !fits || Math.abs(state[axis.pan] - atStart) < 1;
+    }
+
+    /** After a re-layout: keep a pinned graph in the corner, and never leave content needlessly cut off. */
+    function clampPanToContent(axis, wasPinned) {
+        const { view, atStart, atEnd, fits } = getPanLimits(axis);
+        if (view === 0) return;
+        state[axis.pan] =
+            fits && wasPinned
+                ? atStart
+                : clamp(state[axis.pan], Math.min(atStart, atEnd), Math.max(atStart, atEnd));
+    }
+
+    function scrollGraph(dx, dy) {
+        let moved = false;
+        for (const [axis, delta] of [[scrollAxes.x, dx], [scrollAxes.y, dy]]) {
+            const { before, after } = getScrollRange(axis);
+            const step = clamp(delta, -before, after);
+            if (step === 0) continue;
+            state[axis.pan] -= step;
+            moved = true;
+        }
+        if (!moved) return;
+        state.hasUserInteracted = true;
+        applyWorldTransform();
+    }
+
+    function getThumb(axis) {
+        const { view, before, after } = getScrollRange(axis);
+        const track = axis.bar.getBoundingClientRect()[axis.size];
+        const hiddenPx = before + after;
+        const size = Math.min(track, Math.max(MIN_THUMB_SIZE, (track * view) / (view + hiddenPx)));
+        const free = track - size;
+        return { size, offset: hiddenPx > 0 ? (free * before) / hiddenPx : 0, free, hiddenPx };
+    }
+
+    function updateScrollbars() {
+        for (const axis of Object.values(scrollAxes)) {
+            const { view, before, after } = getScrollRange(axis);
+            const needed = view > 0 && before + after >= 1;
+            axis.bar.classList.toggle('hidden', !needed);
+            if (!needed) continue;
+            const { size, offset } = getThumb(axis);
+            const thumb = axis.bar.firstElementChild;
+            thumb.style[axis.size] = `${size}px`;
+            thumb.style[axis.start] = `${offset}px`;
+        }
+    }
+
+    for (const axis of Object.values(scrollAxes)) {
+        axis.bar.addEventListener('mousedown', (e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            hideContextMenu();
+            const { size, offset, free, hiddenPx } = getThumb(axis);
+
+            if (!e.target.classList.contains('scrollbar-thumb')) {
+                // Click on the track scrolls by one page towards the pointer
+                const pos = e[axis.client] - axis.bar.getBoundingClientRect()[axis.start];
+                const page = el.graphView.getBoundingClientRect()[axis.size] * 0.9 * (pos < offset ? -1 : 1);
+                if (pos < offset || pos > offset + size) {
+                    scrollGraph(axis === scrollAxes.x ? page : 0, axis === scrollAxes.y ? page : 0);
+                }
+                return;
+            }
+            const { before, after } = getScrollRange(axis);
+            thumbDrag = {
+                axis,
+                startPointer: e[axis.client],
+                startPan: state[axis.pan],
+                before,
+                after,
+                ratio: free > 0 ? hiddenPx / free : 0
+            };
+            axis.bar.classList.add('dragging');
+        });
+    }
+
+    window.addEventListener('mousemove', (e) => {
+        if (!thumbDrag) return;
+        const { axis, startPointer, startPan, before, after, ratio } = thumbDrag;
+        state[axis.pan] = startPan - clamp((e[axis.client] - startPointer) * ratio, -before, after);
+        state.hasUserInteracted = true;
+        applyWorldTransform();
+    });
+
+    window.addEventListener('mouseup', () => {
+        if (!thumbDrag) return;
+        thumbDrag.axis.bar.classList.remove('dragging');
+        thumbDrag = null;
+        updateScrollbars();
+    });
 
     // Drag to pan
     let isDragging = false;
@@ -1666,37 +1711,37 @@
             dragMoved = false;
             return;
         }
-        if (e.target.closest('.graph-node') || e.target.closest('.graph-hud')) return;
+        if (e.target.closest('.graph-node, .graph-hud, .graph-scrollbar')) return;
         hideContextMenu();
         if (state.selectedUid) {
             selectNode(null);
         }
     });
 
-    // Smooth mouse-wheel & trackpad zoom / pan
+    // Wheel scrolls vertically, Shift+wheel horizontally, Ctrl/Cmd+wheel (or pinch) zooms
     el.graphView.addEventListener(
         'wheel',
         (e) => {
             e.preventDefault();
             hideContextMenu();
+            if (thumbDrag) return;
 
-            // Two-finger horizontal scroll or Shift+wheel pans smoothly
-            if (!e.ctrlKey && !e.metaKey && (e.shiftKey || Math.abs(e.deltaX) > 2)) {
-                const panDx = e.shiftKey && e.deltaX === 0 ? e.deltaY : e.deltaX;
-                const panDy = e.shiftKey && e.deltaX === 0 ? 0 : e.deltaY;
-                state.panX -= panDx;
-                state.panY -= panDy;
-                state.hasUserInteracted = true;
-                applyWorldTransform();
+            // Chromium reports pixels; Firefox (VS Code for the Web) may report lines or pages
+            const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.graphView.clientHeight : 1;
+            const deltaX = e.deltaX * unit;
+            const deltaY = e.deltaY * unit;
+
+            if (!e.ctrlKey && !e.metaKey) {
+                const swapAxes = e.shiftKey && deltaX === 0;
+                scrollGraph(swapAxes ? deltaY : deltaX, swapAxes ? 0 : deltaY);
                 return;
             }
 
             const rect = el.graphView.getBoundingClientRect();
             const mx = e.clientX - rect.left;
             const my = e.clientY - rect.top;
-            const clampedDelta = clamp(e.deltaY, -80, 80);
-            const sensitivity = e.ctrlKey ? 0.009 : 0.0028;
-            const factor = Math.exp(-clampedDelta * sensitivity);
+            // Pinch sends many small deltas, a wheel notch one large one: cap it at about 20% per notch
+            const factor = Math.exp(-clamp(deltaY, -20, 20) * 0.009);
             zoomAroundPoint(factor, mx, my);
         },
         { passive: false }
@@ -2023,17 +2068,14 @@
             // Auto-load any newly revealed side on Root
             if (state.root) {
                 const sides = getActiveSides();
-                let needAutoLoad = false;
-                sides.forEach((side) => {
-                    const branch = state.root[side];
-                    if (!branch.loaded && !branch.loading) {
-                        needAutoLoad = true;
-                        requestExpand('ROOT', side, { anchorUid: 'ROOT', remainingDepth: 1 });
-                    }
-                });
-                if (!needAutoLoad) {
-                    renderAll({ anchorUid: 'ROOT' });
-                }
+                state.hasUserInteracted = false;
+                state.awaitingFirstFrame = true;
+                const missing = sides.filter((side) => !state.root[side].loaded && !state.root[side].loading);
+                // requestExpand renders the graph itself
+                missing.forEach((side) => requestExpand('ROOT', side, { anchorUid: null, remainingDepth: 1 }));
+                if (missing.length === 0) renderAll();
+                autoFrameGraph();
+                settleInitialExpand();
             }
         });
     });
@@ -2057,7 +2099,7 @@
         applyPrefsToUI();
         savePrefs();
         renderAll();
-        fitViewToGraph(1.0);
+        autoFrameGraph();
     });
 
     el.btnEdgeStyle.addEventListener('click', () => {
@@ -2105,12 +2147,16 @@
 
     el.btnZoomReset.addEventListener('click', () => {
         state.hasUserInteracted = true;
-        centerOnNode(state.selectedUid || 'ROOT', 1.0);
+        if (state.selectedUid && state.selectedUid !== 'ROOT') {
+            centerOnNode(state.selectedUid, 1.0);
+        } else {
+            autoFrameGraph(1.0);
+        }
     });
 
     el.btnCenterRoot.addEventListener('click', () => {
         state.hasUserInteracted = true;
-        centerOnNode('ROOT', state.scale);
+        autoFrameGraph(state.scale, true);
     });
 
     el.btnFitView.addEventListener('click', () => {
@@ -2143,7 +2189,7 @@
             } else if (e.key === '-') {
                 zoomAroundPoint(1 / 1.18, rect.width / 2, rect.height / 2);
             } else if (e.key === '0') {
-                centerOnNode('ROOT', 1.0);
+                autoFrameGraph(1.0);
             }
         }
     });

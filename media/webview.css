@@ -430,6 +430,48 @@ body {
     z-index: 2;
 }
 
+/* Scrollbars */
+.graph-scrollbar {
+    position: absolute;
+    z-index: 17;
+    cursor: default;
+}
+
+.scrollbar-x {
+    left: 0;
+    right: 10px;
+    bottom: 0;
+    height: 10px;
+}
+
+.scrollbar-y {
+    top: 0;
+    bottom: 10px;
+    right: 0;
+    width: 10px;
+}
+
+.scrollbar-thumb {
+    position: absolute;
+    background: var(--vscode-scrollbarSlider-background, rgba(121, 121, 121, 0.4));
+}
+
+.scrollbar-x .scrollbar-thumb {
+    height: 100%;
+}
+
+.scrollbar-y .scrollbar-thumb {
+    width: 100%;
+}
+
+.scrollbar-thumb:hover {
+    background: var(--vscode-scrollbarSlider-hoverBackground, rgba(100, 100, 100, 0.7));
+}
+
+.graph-scrollbar.dragging .scrollbar-thumb {
+    background: var(--vscode-scrollbarSlider-activeBackground, rgba(191, 191, 191, 0.4));
+}
+
 /* SVG Edges */
 .edge-path {
     fill: none;
@@ -759,28 +801,32 @@ body.hide-filenames .node-file {
     color: var(--search-ring);
 }
 
-.node-toggle.pos-right {
-    right: -18px;
+.node-toggle.pos-right,
+.node-toggle.pos-left {
     top: 50%;
     margin-top: -8px;
 }
 
+.node-toggle.pos-bottom,
+.node-toggle.pos-top {
+    left: 50%;
+    margin-left: -8px;
+}
+
+.node-toggle.pos-right {
+    right: -18px;
+}
+
 .node-toggle.pos-left {
-    left: -19px;
-    top: 50%;
-    margin-top: -8px;
+    left: -20px;
 }
 
 .node-toggle.pos-bottom {
     bottom: -18px;
-    left: 50%;
-    margin-left: -8px;
 }
 
 .node-toggle.pos-top {
     top: -18px;
-    left: 50%;
-    margin-left: -8px;
 }
 
 .node-root > .node-toggle.pos-right {

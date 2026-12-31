@@ -2,7 +2,7 @@
   "name": "multi-windows-tool",
   "displayName": "Multi-Windows-Tool",
   "description": "在独立窗口中显示引用查找和调用层级",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "publisher": "DoubleX",
   "repository": {
   "type": "git",
